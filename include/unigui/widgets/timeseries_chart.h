@@ -78,6 +78,7 @@ private:
     struct Series {
         int id; TimeSeriesDef def;
         std::deque<std::pair<double, float>> points;  // timestamp → value
+        bool visible = true;  // toggled by clicking the legend swatch
     };
     struct RefLine { int id; std::string label; double value; ImU32 color; };
     std::vector<Series> series_;

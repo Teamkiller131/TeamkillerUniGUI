@@ -95,10 +95,14 @@ void TimeSeriesChart::Render() {
                 }, &xAxisFmt_);
         }
         // X axis: lock once (preserves user zoom/pan)
-        if (xRangeSet_)
+        if (xRangeSet_) {
             ImPlot::SetupAxisLimits(ImAxis_X1, xMin_, xMax_, ImPlotCond_Once);
-        else
+            // Forbid panning/zooming the visible range outside [xMin_, xMax_]
+            // (e.g. before 09:30 or after 15:00 for the intraday trading window).
+            ImPlot::SetupAxisLimitsConstraints(ImAxis_X1, xMin_, xMax_);
+        } else {
             ImPlot::SetupAxisLimits(ImAxis_X1, 0, frameCounter_ > 0 ? frameCounter_ : 1, ImPlotCond_Once);
+        }
 
         // Y axis behavior:
         //  • auto-fit + range-fit (default): Y rescales to data inside the visible
@@ -117,7 +121,7 @@ void TimeSeriesChart::Render() {
 
         // ── Plot each series ──────────────────────────────────────────
         for (auto& s : series_) {
-            if (s.points.empty()) continue;
+            if (s.points.empty() || !s.visible) continue;
 
             // Extract x/y vectors
             std::vector<double> xs, ys;
@@ -160,14 +164,22 @@ void TimeSeriesChart::Render() {
         ImGui::SetTooltip("%s", tip.c_str());
     }
 
-    // Legend
-    if (legend_ && series_.size() > 1) {
+    // Legend — clickable: click a swatch to toggle that series' visibility.
+    if (legend_ && !series_.empty()) {
         for (auto& s : series_) {
             ImGui::SameLine();
-            ImGui::ColorButton(s.def.label.c_str(),
-                ImGui::ColorConvertU32ToFloat4(s.def.color));
+            ImGui::PushID(s.id);
+            ImVec4 swatch = ImGui::ColorConvertU32ToFloat4(s.def.color);
+            if (!s.visible) swatch.w *= 0.30f;  // dim the swatch when hidden
+            if (ImGui::ColorButton(s.def.label.c_str(), swatch,
+                    ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoDragDrop))
+                s.visible = !s.visible;
             ImGui::SameLine();
+            ImGui::PushStyleColor(ImGuiCol_Text,
+                ImGui::GetStyleColorVec4(s.visible ? ImGuiCol_Text : ImGuiCol_TextDisabled));
             ImGui::TextUnformatted(s.def.label.c_str());
+            ImGui::PopStyleColor();
+            ImGui::PopID();
         }
     }
     ImGui::PopID();
