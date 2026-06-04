@@ -95,6 +95,15 @@ private:
     bool crosshair_ = false;
     std::function<std::string(double, const std::vector<double>&)> crosshairFmt_;
     std::function<int(double, char*, int, void*)> xAxisFmt_;
+    // Visible X-axis span (in axis units) of the most recent frame. Updated from
+    // ImPlot::GetPlotLimits each frame and forwarded to the X-axis formatter via
+    // xFmtCtx_ so it can pick a zoom-dependent label precision.
+    double lastXSpanSec_ = 0.0;
+    struct XAxisFmtCtx {
+        std::function<int(double, char*, int, void*)>* fn = nullptr;
+        double* span = nullptr;
+    };
+    XAxisFmtCtx xFmtCtx_;
     bool legend_ = true;
     bool panEnabled_ = true;
     bool zoomEnabled_ = true;

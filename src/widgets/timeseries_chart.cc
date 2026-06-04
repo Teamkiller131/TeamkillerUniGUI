@@ -88,11 +88,15 @@ void TimeSeriesChart::Render() {
             ImPlot::SetupAxis(ImAxis_Y3, yLabel_.empty() ? nullptr : yLabel_.c_str());
         }
         if (xAxisFmt_) {
+            // Forward the previous frame's visible X span to the formatter so it
+            // can adapt label precision to the current zoom level.
+            xFmtCtx_.fn = &xAxisFmt_;
+            xFmtCtx_.span = &lastXSpanSec_;
             ImPlot::SetupAxisFormat(ImAxis_X1,
                 [](double value, char* buff, int size, void* data) -> int {
-                    auto* fn = static_cast<std::function<int(double, char*, int, void*)>*>(data);
-                    return (*fn)(value, buff, size, nullptr);
-                }, &xAxisFmt_);
+                    auto* ctx = static_cast<XAxisFmtCtx*>(data);
+                    return (*ctx->fn)(value, buff, size, ctx->span);
+                }, &xFmtCtx_);
         }
         // X axis: lock once (preserves user zoom/pan)
         if (xRangeSet_) {
@@ -117,6 +121,13 @@ void TimeSeriesChart::Render() {
         } else {
             ImPlot::SetupAxis(ImAxis_Y1, yLabel);
             ImPlot::SetupAxisLimits(ImAxis_Y1, yMin_, yMax_, ImPlotCond_Once);
+        }
+
+        // Capture the current visible X span so the X-axis formatter (invoked
+        // during EndPlot) can pick a zoom-dependent label precision.
+        {
+            ImPlotRect lim = ImPlot::GetPlotLimits(ImAxis_X1);
+            lastXSpanSec_ = lim.X.Max - lim.X.Min;
         }
 
         // ── Plot each series ──────────────────────────────────────────
