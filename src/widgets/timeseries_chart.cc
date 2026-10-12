@@ -52,6 +52,7 @@ void TimeSeriesChart::SetXAxisRange(double min, double max) {
     xRangeSet_ = true;
     xMin_ = min;
     xMax_ = max;
+    xRangeDirty_ = true;   // [FIX-20261012] 下一帧用 Always 刷一次（见 SetupAxisLimits 注释）
 }
 
 std::vector<double> TimeSeriesChart::MakeTicks(double lo, double hi, double step, int maxTicks) {
@@ -296,10 +297,20 @@ void TimeSeriesChart::Render() {
                 },
                 &xAxisFmt_);
         }
-        // X axis: lock once (preserves user zoom/pan)
-        if (xRangeSet_)
-            ImPlot::SetupAxisLimits(ImAxis_X1, xMin_, xMax_, ImPlotCond_Once);
-        else
+        // X axis: lock once (preserves user zoom/pan).
+        // [FIX-20261012] ImPlotCond_Once 在图表**首帧**就锁死范围（那时可能还没数据，
+        //   锁到 [0, frameCounter]）——之后 SetXAxisRange(epoch 秒) 再设也不生效（Once
+        //   语义=只设一次）。历史价价窗口实证：数据加载到客户端但 X 轴还在 [0,~0]，
+        //   曲线永远在视野外。修法：SetXAxisRange 打脏标记，本帧用 Always 强制刷，
+        //   之后恢复 Once（保用户缩放/平移不被覆盖）。
+        if (xRangeSet_) {
+            if (xRangeDirty_) {
+                ImPlot::SetupAxisLimits(ImAxis_X1, xMin_, xMax_, ImPlotCond_Always);
+                xRangeDirty_ = false;
+            } else {
+                ImPlot::SetupAxisLimits(ImAxis_X1, xMin_, xMax_, ImPlotCond_Once);
+            }
+        } else
             ImPlot::SetupAxisLimits(ImAxis_X1, 0, frameCounter_ > 0 ? frameCounter_ : 1,
                                     ImPlotCond_Once);
         // Apply a keyboard pan/zoom computed last frame (one-frame override, the

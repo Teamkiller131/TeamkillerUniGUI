@@ -406,6 +406,7 @@ private:
     bool themeBackground_ = true;
     ImU32 gridColor_ = IM_COL32(60, 60, 70, 70);
     double frameCounter_ = 0;
+    bool xRangeDirty_ = false;   // [FIX-20261012] SetXAxisRange 后下一帧用 Always 刷
 };
 
 } // namespace unigui
