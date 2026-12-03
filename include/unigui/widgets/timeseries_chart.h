@@ -76,6 +76,12 @@ public:
     void SetMaxRenderPoints(int n);
 
     /// Auto-fit Y axis range.
+    ///
+    /// Every auto-fit path (padded fit and the min-span floor) only looks at what is
+    /// actually drawn: a series or reference line hidden through the legend — a click on
+    /// its legend entry — is left out, so the axis is scaled to the lines on screen.
+    /// (ImPlot's own item fit already skipped hidden items; the widget's range math did
+    /// not, so hiding an outlier left the Y axis stretched by a line nobody could see.)
     void SetYAxisAutoFit(bool on);
     /// When true (default) and auto-fit is on, the Y axis fits ONLY to data that
     /// falls inside the currently visible X range (ImPlotAxisFlags_RangeFit), so
@@ -229,6 +235,39 @@ public:
     void SetCrosshairEnabled(bool on) { crosshair_ = on; }
     /// Show legend.
     void SetLegendEnabled(bool on) { legend_ = on; }
+    /// Readout of every visible series' latest value, drawn inside the plot's top-left
+    /// corner: one line per series — colour swatch, legend label, value. A legend says
+    /// which line is which; this also says where each one is *now*, without hunting for
+    /// the right-hand end of the curve or hovering it.
+    ///
+    /// "Latest" is the point with the largest X in the series (LatestPoint) — the
+    /// right-hand end of the drawn line. Series hidden through the legend are left out
+    /// (same rule as the Y auto-fit); a series without points shows "--".
+    void SetLatestValuesEnabled(bool on) { latestValues_ = on; }
+    bool LatestValuesEnabled() const { return latestValues_; }
+    /// How the readout turns a value into text. Unset (default) prints "%.2f". Apps pass
+    /// their own when the chart's unit needs another precision or a suffix:
+    /// `SetLatestValueFormatter([](double v) { return Fmt(v, 4); })`.
+    void SetLatestValueFormatter(std::function<std::string(double)> fn) {
+        latestFmt_ = std::move(fn);
+    }
+    /// One row of the latest-values readout.
+    struct LatestValue {
+        std::string label;     // series label ("" when the series has none)
+        ImU32 color = 0;       // series colour
+        bool hasValue = false; // false: the series has no points → the readout shows "--"
+        double value = 0.0;
+    };
+    /// The rows the last rendered frame drew — series order, visible series only. Empty
+    /// while the readout is off and before the first frame. Public so tests can pin
+    /// "hidden series are left out" and apps can mirror the readout elsewhere.
+    const std::vector<LatestValue>& GetLatestValues() const { return latestRows_; }
+    /// Pure pick (public so tests can pin it without an ImPlot frame): the point with
+    /// the largest X in `pts` — where the drawn line is "now". Not merely back():
+    /// SetSeriesData sorts, but AppendPoint/UpsertPoint callers may feed timestamps out
+    /// of order and Render re-sorts defensively. False for an empty series.
+    static bool LatestPoint(const std::deque<std::pair<double, float>>& pts, double& x,
+                            float& value);
     /// \deprecated Never worked. Both this and SetZoomEnabled mapped to the *same*
     /// `ImPlotAxisFlags_NoMenus` bit, and the computed flags were `(void)`-ed in
     /// `Render` — so neither ever gated input. Someone trusted them and shipped a
@@ -322,6 +361,14 @@ public:
         SetLegendEnabled(on);
         return *this;
     }
+    TimeSeriesChart& WithLatestValuesEnabled(bool on) {
+        SetLatestValuesEnabled(on);
+        return *this;
+    }
+    TimeSeriesChart& WithLatestValueFormatter(std::function<std::string(double)> fn) {
+        SetLatestValueFormatter(std::move(fn));
+        return *this;
+    }
     /// \deprecated No-op — see SetPanEnabled.
     UNIGUI_DEPRECATED("no-op; use SetYAxisSpanLock() or ImPlotAxisFlags_Lock")
     TimeSeriesChart& WithPanEnabled(bool /*on*/) { return *this; }
@@ -406,6 +453,18 @@ private:
     bool themeBackground_ = true;
     ImU32 gridColor_ = IM_COL32(60, 60, 70, 70);
     double frameCounter_ = 0;
+    bool latestValues_ = false; // top-left readout of each visible series' latest value
+    std::function<std::string(double)> latestFmt_; // unset → "%.2f"
+    std::vector<LatestValue> latestRows_; // rebuilt every rendered frame while the readout is on
+    // Legend-hidden state per series / reference line, read back after each plot call and
+    // consumed by the NEXT frame's Y fit and readout: ImPlot scopes item IDs to an ID it
+    // pushes only when the setup phase finishes, so the state cannot be looked up where
+    // the fit runs (before the setup is locked). 0 = shown, 1 = hidden.
+    std::vector<char> legendHidden_;
+    std::vector<char> refHidden_;
+    /// Draws the readout. Only valid between BeginPlot and EndPlot (needs GetPlotRect and
+    /// the plot's item state), so it is private and called from Render.
+    void DrawLatestValues();
 };
 
 } // namespace unigui

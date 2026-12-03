@@ -3,9 +3,12 @@
 
 #include <imgui.h>
 #include <implot.h>
+#include <implot_internal.h> // ImPlotItem::Show — inject a legend click from the test
 
 #include <gtest/gtest.h>
+#include <deque>
 #include <memory>
+#include <utility>
 #include <vector>
 
 using namespace unigui;
@@ -317,6 +320,216 @@ TEST_F(SpanLockFrameTest, XSessionTicks_RenderWithoutCrash) {
     chart_->SetXAxisSessionTicks(true);
     Frame();
     Frame();
+}
+
+// ── Legend-hidden series: Y auto-fit + latest-values readout (headless frames) ────
+// A trader hides an outlier through the legend to read the lines that are left — the
+// axis must rescale to what is on screen instead of staying stretched by a line nobody
+// can see, and the readout must stop quoting it. Hiding is injected exactly the way a
+// legend click does it (ImPlot: item->Show = !item->Show), between frames. The widget
+// reads the legend state back after each plot call, so every assertion comes two frames
+// after the toggle: one to read, one to apply.
+
+namespace {
+
+class VisibleFitFrameTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        IMGUI_CHECKVERSION();
+        ImGui::CreateContext();
+        ImPlot::CreateContext();
+        ImGui::GetIO().DisplaySize = ImVec2(800, 600);
+        ImGui::GetIO().Fonts->Build();
+        chart_ = std::make_unique<TimeSeriesChart>("visiblefit");
+        chart_->SetXAxisRange(0.0, 20.0); // fixed X window: every point counts for the fit
+        a_ = AddLine("A", 0.0);           // 0, 1, …, 10
+        b_ = AddLine("B", 1000.0);        // 1000, 1001, …, 1010
+    }
+    void TearDown() override {
+        chart_.reset();
+        ImPlot::DestroyContext();
+        ImGui::DestroyContext();
+    }
+
+    void Frame() {
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(0, 0));
+        ImGui::SetNextWindowSize(ImVec2(800, 600));
+        ImGui::Begin("host");
+        chart_->Render();
+        ImGui::End();
+        ImGui::Render();
+    }
+
+    // Legend click on `item` (plot items in creation order: A = 0, B = 1).
+    void ShowItem(int item, bool shown) {
+        ImPlotContext* ctx = ImPlot::GetCurrentContext();
+        for (int n = 0; n < ctx->Plots.GetMapSize(); ++n) {
+            ImPlotPlot* plot = ctx->Plots.TryGetMapData(n);
+            if (!plot)
+                continue;
+            ImPlotItem* it = plot->Items.GetItemByIndex(item);
+            if (it && it->ID != 0) {
+                it->Show = shown;
+                return;
+            }
+        }
+        FAIL() << "plot item " << item << " not found";
+    }
+
+    std::pair<double, double> Seen() const { return chart_->GetYAxisRange(); }
+
+    std::unique_ptr<TimeSeriesChart> chart_;
+    int a_ = -1;
+    int b_ = -1;
+
+private:
+    int AddLine(const char* label, double base) {
+        TimeSeriesDef def;
+        def.label = label;
+        const int id = chart_->AddSeries(def);
+        std::vector<double> xs, ys;
+        for (int i = 0; i <= 10; ++i) {
+            xs.push_back(i);
+            ys.push_back(base + i);
+        }
+        chart_->SetSeriesData(id, xs, ys);
+        return id;
+    }
+};
+} // namespace
+
+TEST_F(VisibleFitFrameTest, HiddenSeries_IsLeftOutOfThePaddedFit) {
+    Frame();
+    Frame();
+    // Both lines on screen: [0, 1010] padded by 5% of the span.
+    auto s = Seen();
+    EXPECT_NEAR(s.first, -50.5, 1e-9);
+    EXPECT_NEAR(s.second, 1060.5, 1e-9);
+    // Hide the high line: the axis rescales to A alone.
+    ShowItem(1, false);
+    Frame();
+    Frame();
+    s = Seen();
+    EXPECT_NEAR(s.first, -0.5, 1e-9);
+    EXPECT_NEAR(s.second, 10.5, 1e-9);
+    // Show it again: back to the combined range.
+    ShowItem(1, true);
+    Frame();
+    Frame();
+    s = Seen();
+    EXPECT_NEAR(s.first, -50.5, 1e-9);
+    EXPECT_NEAR(s.second, 1060.5, 1e-9);
+}
+
+TEST_F(VisibleFitFrameTest, HiddenSeries_IsLeftOutOfTheMinSpanFit) {
+    chart_->SetYAxisMinSpan(2000.0); // both cases sit under the floor → centred on the data
+    Frame();
+    Frame();
+    auto s = Seen();
+    EXPECT_NEAR(s.first, -495.0, 1e-9); // centre 505
+    EXPECT_NEAR(s.second, 1505.0, 1e-9);
+    ShowItem(1, false);
+    Frame();
+    Frame();
+    s = Seen();
+    EXPECT_NEAR(s.first, -995.0, 1e-9); // centre 5 — B no longer pulls the centre up
+    EXPECT_NEAR(s.second, 1005.0, 1e-9);
+}
+
+TEST_F(VisibleFitFrameTest, AllHidden_HoldsTheRangeTheUserWasLookingAt) {
+    Frame();
+    Frame();
+    // First only B goes: the axis tightens to A alone.
+    ShowItem(1, false);
+    Frame();
+    Frame();
+    const auto before = Seen();
+    EXPECT_NEAR(before.second, 10.5, 1e-9);
+    // Then A as well — nothing left to fit: keep the last range rather than snap to
+    // ImPlot's empty auto-fit (and not drift back to the combined one either).
+    ShowItem(0, false);
+    Frame();
+    Frame();
+    EXPECT_NEAR(Seen().first, before.first, 1e-9);
+    EXPECT_NEAR(Seen().second, before.second, 1e-9);
+}
+
+TEST_F(VisibleFitFrameTest, HiddenRefLine_IsLeftOutOfTheFit) {
+    chart_->AddRefLine("alarm", 5000.0, IM_COL32(255, 80, 80, 255)); // plot item 2
+    Frame();
+    Frame();
+    // A shown reference line (threshold) takes part in the fit, as before.
+    auto s = Seen();
+    EXPECT_NEAR(s.first, -250.0, 1e-9); // [0, 5000] padded by 5% of the span (250)
+    EXPECT_NEAR(s.second, 5250.0, 1e-9);
+    ShowItem(2, false);
+    Frame();
+    Frame();
+    s = Seen();
+    EXPECT_NEAR(s.first, -50.5, 1e-9); // back to the two series alone
+    EXPECT_NEAR(s.second, 1060.5, 1e-9);
+}
+
+TEST_F(VisibleFitFrameTest, LatestValues_ListVisibleSeriesOnly) {
+    chart_->SetLatestValuesEnabled(true);
+    Frame();
+    Frame();
+    auto rows = chart_->GetLatestValues();
+    ASSERT_EQ(rows.size(), 2u);
+    EXPECT_EQ(rows[0].label, "A");
+    EXPECT_TRUE(rows[0].hasValue);
+    EXPECT_DOUBLE_EQ(rows[0].value, 10.0);
+    EXPECT_EQ(rows[1].label, "B");
+    EXPECT_TRUE(rows[1].hasValue);
+    EXPECT_DOUBLE_EQ(rows[1].value, 1010.0);
+    // A hidden line is not quoted.
+    ShowItem(1, false);
+    Frame();
+    Frame();
+    rows = chart_->GetLatestValues();
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].label, "A");
+    // A series that ran out of points still gets a row, flagged "no value" ("--").
+    chart_->SetSeriesData(a_, {}, {});
+    Frame();
+    rows = chart_->GetLatestValues();
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].label, "A");
+    EXPECT_FALSE(rows[0].hasValue);
+}
+
+TEST_F(VisibleFitFrameTest, LatestValues_OffByDefault_NoRowsAndNoEffectOnFit) {
+    Frame();
+    Frame();
+    EXPECT_TRUE(chart_->GetLatestValues().empty());
+    chart_->SetLatestValuesEnabled(true);
+    chart_->SetLatestValueFormatter(
+        [](double v) { return std::to_string(static_cast<long long>(v)) + "bp"; });
+    Frame();
+    const auto rows = chart_->GetLatestValues();
+    ASSERT_EQ(rows.size(), 2u);
+    EXPECT_DOUBLE_EQ(rows[0].value, 10.0);
+    EXPECT_NEAR(Seen().first, -50.5, 1e-9);
+}
+
+TEST(TimeSeriesChartTest, LatestPoint_PicksLargestX_NotBack) {
+    // AppendPoint/UpsertPoint callers may feed timestamps out of order: "latest" is the
+    // largest X, wherever it sits in the container.
+    std::deque<std::pair<double, float>> pts = {
+        {5.0, 50.0f}, {1.0, 10.0f}, {9.0, 90.0f}, {7.0, 70.0f}};
+    double x = 0.0;
+    float v = 0.0f;
+    ASSERT_TRUE(TimeSeriesChart::LatestPoint(pts, x, v));
+    EXPECT_DOUBLE_EQ(x, 9.0);
+    EXPECT_FLOAT_EQ(v, 90.0f);
+}
+
+TEST(TimeSeriesChartTest, LatestPoint_EmptySeries_IsNoValue) {
+    std::deque<std::pair<double, float>> pts;
+    double x = 0.0;
+    float v = 0.0f;
+    EXPECT_FALSE(TimeSeriesChart::LatestPoint(pts, x, v));
 }
 
 // ── Session-aligned X ticks (pure MakeSessionTicks math) ──────────────────────

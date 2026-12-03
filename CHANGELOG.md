@@ -30,6 +30,24 @@
   Known upstream gap documented (secondary OS windows are sized in logical
   units by this ImGui fork — see docs/BACKENDS.md §7.2).
 
+- **TimeSeriesChart: latest-values readout.** `SetLatestValuesEnabled(true)` draws a
+  small panel in the plot's top-left corner — one line per series: colour swatch,
+  legend label, and where the line is *now* (its point with the largest X). A legend
+  says which line is which; this also says where each one is, without hunting for the
+  right-hand end of the curve or hovering it. `SetLatestValueFormatter` overrides the
+  default `%.2f`; `GetLatestValues()` exposes the rows the last frame drew. Series
+  hidden through the legend are left out, the same rule the Y auto-fit follows; a
+  series without points shows `--`.
+
+### Fixed
+- **TimeSeriesChart: a legend-hidden series no longer stretches the Y axis.** The
+  widget's own range math (the padded fit and the min-span floor) scanned every series
+  whether or not the user had clicked its legend entry off — ImPlot's item fit already
+  skipped hidden items, but the widget never consulted that state. Hiding an outlier
+  to read the lines that were left left the axis exactly as stretched as before. Both
+  fit paths now ignore hidden series and hidden reference lines; with everything
+  hidden the last range is held instead of snapping to ImPlot's empty auto-fit.
+
 ## [4.9.1] - 2026-08-14
 
 ### Added

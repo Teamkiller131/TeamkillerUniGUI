@@ -3,6 +3,7 @@
 #include <unigui/widgets/timeseries_chart.h>
 
 #include <imgui_internal.h> // SetKeyOwner (key ownership while nav-focused)
+#include <implot_internal.h> // ImPlotItem::Show — legend-toggled (hidden) items drive no Y fit
 
 #include <algorithm>
 #include <cmath>
@@ -222,6 +223,93 @@ int TimeSeriesChart::GetSeriesPointCount(int seriesId) const {
     return -1;
 }
 
+bool TimeSeriesChart::LatestPoint(const std::deque<std::pair<double, float>>& pts, double& x,
+                                  float& value) {
+    if (pts.empty())
+        return false;
+    size_t best = 0;
+    for (size_t i = 1; i < pts.size(); ++i)
+        if (pts[i].first > pts[best].first)
+            best = i;
+    x = pts[best].first;
+    value = pts[best].second;
+    return true;
+}
+
+void TimeSeriesChart::DrawLatestValues() {
+    if (latestRows_.empty())
+        return;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    // Plotting area in pixels = the two corners of the (X1, Y1) limits. Axes are passed
+    // explicitly: a Y3 series leaves Y3 as ImPlot's current axis after its PlotLine.
+    const ImPlotRect lim = ImPlot::GetPlotLimits(ImAxis_X1, ImAxis_Y1);
+    const ImVec2 tl = ImPlot::PlotToPixels(lim.X.Min, lim.Y.Max, ImAxis_X1, ImAxis_Y1);
+    const ImVec2 br = ImPlot::PlotToPixels(lim.X.Max, lim.Y.Min, ImAxis_X1, ImAxis_Y1);
+    const ImRect plot(ImVec2(std::min(tl.x, br.x), std::min(tl.y, br.y)),
+                      ImVec2(std::max(tl.x, br.x), std::max(tl.y, br.y)));
+    const float textH = ImGui::GetTextLineHeight();
+    const float rowH = textH * 1.3f;
+    const float pad = std::max(4.0f, textH * 0.3f);
+    const float swatch = std::max(4.0f, textH * 0.42f);
+    const float gap = std::max(3.0f, textH * 0.2f);
+
+    // Value column: format once, measure the widest so the numbers line up right-aligned.
+    std::vector<std::string> texts;
+    texts.reserve(latestRows_.size());
+    float labelW = 0.0f, valueW = 0.0f;
+    for (const auto& row : latestRows_) {
+        if (!row.hasValue) {
+            texts.emplace_back("--");
+        } else if (latestFmt_) {
+            texts.push_back(latestFmt_(row.value));
+        } else {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "%.2f", row.value);
+            texts.emplace_back(buf);
+        }
+        valueW = std::max(valueW, ImGui::CalcTextSize(texts.back().c_str()).x);
+        if (!row.label.empty())
+            labelW = std::max(labelW, ImGui::CalcTextSize(row.label.c_str()).x);
+    }
+    const bool hasLabel = labelW > 0.0f;
+
+    // Plot area collapsed to nothing (window minimized / panel dragged shut): nothing to draw on.
+    if (plot.Max.x - plot.Min.x < 1.0f || plot.Max.y - plot.Min.y < 1.0f)
+        return;
+    const ImVec2 origin(plot.Min.x + gap, plot.Min.y + pad * 0.5f);
+    const float width = pad * 2 + swatch + gap + (hasLabel ? labelW + gap * 2 : 0) + valueW;
+    const ImVec2 blockMax(origin.x + width, origin.y + pad + rowH * (float) latestRows_.size());
+
+    dl->PushClipRect(plot.Min, plot.Max, true);
+    // Same tint as the legend panel, but denser: the block sits over the left end of the
+    // curves (intraday charts start at the left edge) and the numbers must stay legible
+    // when lines pass behind it — yet a spike hiding under it should still show through
+    // faintly, so the reader knows it is there. (The legend is more translucent because
+    // it only names the lines.) Drawn before EndPlot, so the legend/annotations ImPlot
+    // appends there stay on top of it.
+    ImVec4 panelBg = ImPlot::GetStyleColorVec4(ImPlotCol_LegendBg);
+    panelBg.w = 0.8f;
+    dl->AddRectFilled(origin, blockMax, ImGui::GetColorU32(panelBg), 3.0f);
+    const ImU32 textCol = ImGui::GetColorU32(ImGuiCol_Text);
+    const ImU32 noDataCol = ImGui::GetColorU32(ImGuiCol_TextDisabled);
+    float y = origin.y + pad;
+    for (size_t i = 0; i < latestRows_.size(); ++i, y += rowH) {
+        const LatestValue& row = latestRows_[i];
+        const float swY = y + (textH - swatch) * 0.5f;
+        dl->AddRectFilled(ImVec2(origin.x + pad, swY),
+                          ImVec2(origin.x + pad + swatch, swY + swatch), row.color);
+        float x = origin.x + pad + swatch + gap;
+        if (hasLabel) {
+            if (!row.label.empty())
+                dl->AddText(ImVec2(x, y), row.color, row.label.c_str());
+            x += labelW + gap * 2;
+        }
+        dl->AddText(ImVec2(x + valueW - ImGui::CalcTextSize(texts[i].c_str()).x, y),
+                    row.hasValue ? textCol : noDataCol, texts[i].c_str());
+    }
+    dl->PopClipRect();
+}
+
 void TimeSeriesChart::Render() {
     if (!IsVisible())
         return;
@@ -327,6 +415,25 @@ void TimeSeriesChart::Render() {
         //  • auto-fit only: Y fits the entire dataset regardless of X zoom.
         //  • manual: honor the user-supplied [yMin_, yMax_] (set once, still zoomable).
         const char* yLabel = yLabel_.empty() ? nullptr : yLabel_.c_str();
+        // Legend-toggled items must not drive the Y range: the axis is there to read the
+        // lines that are on screen, so a series (or reference line) the user hid by
+        // clicking its legend entry is left out of every fit below. ImPlot's own item
+        // fit already skipped hidden items; the widget's range math did not, so hiding an
+        // outlier left the axis stretched by a line nobody could see.
+        //
+        // The state lives in legendHidden_ / refHidden_, read back after each plot call
+        // (see the series loop below): ImPlot scopes item IDs to an ImGui ID it pushes
+        // when the setup phase finishes, so ImPlot::GetItem(label) only resolves *after*
+        // a plot call — not here, where the fit has to run before the setup is locked.
+        // A legend click is handled inside EndPlot, so it reaches the fit one frame
+        // after the line disappears (two frames after the click): invisible at frame rate.
+        legendHidden_.resize(series_.size(), 0);
+        refHidden_.resize(refLines_.size(), 0);
+        bool anyHidden = false;
+        for (char h : legendHidden_)
+            anyHidden = anyHidden || h != 0;
+        for (char h : refHidden_)
+            anyHidden = anyHidden || h != 0;
         // Min-span floor: if auto-fitting and the data inside the visible X window
         // (cached from the previous frame) spans less than minYSpan_, pin the Y axis
         // to exactly minYSpan_ centered on the data so a near-flat series isn't blown
@@ -334,12 +441,15 @@ void TimeSeriesChart::Render() {
         bool minSpanApplied = false;
         if (yAutoFit_ && minYSpan_ > 0.0) {
             double lo = 1e300, hi = -1e300;
-            for (auto& s : series_)
-                for (auto& [ts, v] : s.points)
+            for (size_t i = 0; i < series_.size(); ++i) {
+                if (legendHidden_[i])
+                    continue;
+                for (auto& [ts, v] : series_[i].points)
                     if (ts >= lastXMin_ && ts <= lastXMax_) {
                         lo = std::min(lo, (double) v);
                         hi = std::max(hi, (double) v);
                     }
+            }
             if (lo <= hi && (hi - lo) < minYSpan_) {
                 double mid = 0.5 * (lo + hi);
                 ImPlot::SetupAxis(ImAxis_Y1, yLabel);
@@ -358,27 +468,38 @@ void TimeSeriesChart::Render() {
                 // e.g. the FSA alarm line off-screen exactly when price approaches it.
                 double lo = 1e300, hi = -1e300;
                 if (yPadRatio_ > 0.0) {
-                    for (auto& s : series_) {
-                        if (s.def.yAxisId == 3)
+                    for (size_t i = 0; i < series_.size(); ++i) {
+                        if (series_[i].def.yAxisId == 3)
                             continue;   // Y3 series must not drive the Y1 range
-                        for (auto& [ts, v] : s.points) {
+                        if (legendHidden_[i])
+                            continue;
+                        for (auto& [ts, v] : series_[i].points) {
                             if (yRangeFit_ && (ts < lastXMin_ || ts > lastXMax_))
                                 continue;
                             lo = std::min(lo, (double) v);
                             hi = std::max(hi, (double) v);
                         }
                     }
-                    for (auto& line : refLines_) {
-                        lo = std::min(lo, line.value);
-                        hi = std::max(hi, line.value);
+                    for (size_t i = 0; i < refLines_.size(); ++i) {
+                        if (refHidden_[i])
+                            continue;
+                        lo = std::min(lo, refLines_[i].value);
+                        hi = std::max(hi, refLines_[i].value);
                     }
                 }
-                if (yPadRatio_ > 0.0 && lo <= hi) {
+                const bool haveVisible = lo <= hi;
+                if (yPadRatio_ > 0.0 && haveVisible) {
                     // Sign-aware outward padding — math lives in PadRange() (header)
                     // so the tests pin positive/negative/cross-zero/flat-at-zero.
                     auto [plo, phi] = PadRange(lo, hi, yPadRatio_);
                     ImPlot::SetupAxis(ImAxis_Y1, yLabel);
                     ImPlot::SetupAxisLimits(ImAxis_Y1, plo, phi, ImPlotCond_Always);
+                } else if (!haveVisible && anyHidden && lastYMax_ > lastYMin_) {
+                    // Nothing visible left — the user hid every line. Keep the range they
+                    // were just looking at instead of snapping to ImPlot's empty auto-fit,
+                    // so re-showing a line brings the axis back to a familiar place.
+                    ImPlot::SetupAxis(ImAxis_Y1, yLabel);
+                    ImPlot::SetupAxisLimits(ImAxis_Y1, lastYMin_, lastYMax_, ImPlotCond_Always);
                 } else {
                     // No data yet (or padding disabled): keep the legacy AutoFit flags
                     // so an empty chart renders exactly as before.
@@ -451,7 +572,23 @@ void TimeSeriesChart::Render() {
             ImPlot::SetupLegend(ImPlotLocation_NorthEast, ImPlotLegendFlags_None);
 
         // ── Plot each series ──────────────────────────────────────────
-        for (auto& s : series_) {
+        latestRows_.clear();
+        for (size_t si = 0; si < series_.size(); ++si) {
+            auto& s = series_[si];
+            // Readout row for this series — visible series only (hidden ones are left
+            // out, same rule as the fit); a series without points still gets a "--" row.
+            if (latestValues_ && !legendHidden_[si]) {
+                LatestValue row;
+                row.label = s.def.label;
+                row.color = s.def.color;
+                double x = 0.0;
+                float v = 0.0f;
+                if (LatestPoint(s.points, x, v)) {
+                    row.hasValue = true;
+                    row.value = v;
+                }
+                latestRows_.push_back(std::move(row));
+            }
             if (s.points.empty())
                 continue;
 
@@ -474,15 +611,22 @@ void TimeSeriesChart::Render() {
 
             ImPlot::SetAxis(s.def.yAxisId == 3 ? ImAxis_Y3 : ImAxis_Y1);
             ImPlot::PlotLine(s.def.label.c_str(), xs.data(), ys.data(), (int) xs.size());
+            // Read the legend state back for the next frame's fit and readout (see the
+            // fit block for why this cannot be looked up before the setup is locked).
+            const ImPlotItem* item = ImPlot::GetItem(s.def.label.c_str());
+            legendHidden_[si] = (item && !item->Show) ? 1 : 0;
         }
 
-        for (auto& line : refLines_) {
+        for (size_t i = 0; i < refLines_.size(); ++i) {
+            auto& line = refLines_[i];
             ImPlot::SetAxis(ImAxis_Y1);
             // implot 1.0 removed ImPlotCol_Line / SetNextLineStyle; set the item's
             // line colour via the per-call ImPlotSpec instead.
             ImPlotSpec spec;
             spec.LineColor = ImGui::ColorConvertU32ToFloat4(line.color);
             ImPlot::PlotInfLines(line.label.c_str(), &line.value, 1, spec);
+            const ImPlotItem* item = ImPlot::GetItem(line.label.c_str());
+            refHidden_[i] = (item && !item->Show) ? 1 : 0;
         }
 
         plotHovered = ImPlot::IsPlotHovered();
@@ -491,6 +635,11 @@ void TimeSeriesChart::Render() {
         ImPlotRect lim = ImPlot::GetPlotLimits(ImAxis_X1, ImAxis_Y1);
         lastXMin_ = lim.X.Min;
         lastXMax_ = lim.X.Max;
+
+        // Latest-values readout: after the series, so it floats over them; before
+        // EndPlot, so what ImPlot appends there (legend, axes, annotations) stays on top.
+        if (latestValues_)
+            DrawLatestValues();
 
         // ── Keyboard pan/zoom + value readout (plot nav-focused) ─────────
         if (plotFocused) {
