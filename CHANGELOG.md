@@ -51,7 +51,7 @@
 ### Added
 - **TimeSeriesChart: time-axis auto-scroll (follow the latest point).**
   `SetAutoScrollEnabled(true)` keeps the newest point pinned at a fixed fraction of the
-  X axis — `SetAutoScrollAnchor(ratio)`, default 0.8 — and shifts the window forward as
+  X axis — `SetAutoScrollAnchor(ratio)`, default 0.9 — and shifts the window forward as
   data arrives, so a live chart shows "the last while" instead of compressing the whole
   session into one plot. The window width is `SetAutoScrollSpan(seconds)` until the user
   zooms; after a wheel zoom the new width is kept and the view re-anchors. Dragging the
@@ -63,6 +63,11 @@
   returns the window the last frame showed; `AutoScrollWindow()` is the pure window
   computation (unit-tested on its own). Off by default; nothing changes for callers
   that never enable it.
+  The window is written into the axis directly, not through
+  `SetupAxisLimits(…, ImPlotCond_Always)`: ImPlot treats an Always range as input-locked,
+  which would silently disable both wheel zoom and drag while following. The frame tests
+  therefore drive real wheel, drag and keyboard events through ImGui's IO queue — a test
+  that injects the zoomed range cannot see an input lock.
 
 ## [4.9.1] - 2026-08-14
 

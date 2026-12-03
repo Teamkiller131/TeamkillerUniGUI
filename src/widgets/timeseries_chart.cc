@@ -63,7 +63,7 @@ void TimeSeriesChart::ResumeAutoScroll() {
     autoScrollArmed_ = false;
 }
 void TimeSeriesChart::SetAutoScrollAnchor(double ratio) {
-    autoScrollAnchor_ = (std::isfinite(ratio) && ratio > 0.0 && ratio < 1.0) ? ratio : 0.8;
+    autoScrollAnchor_ = (std::isfinite(ratio) && ratio > 0.0 && ratio < 1.0) ? ratio : 0.9;
 }
 void TimeSeriesChart::SetXAxisRange(double min, double max) {
     xRangeSet_ = true;
@@ -348,6 +348,26 @@ std::pair<double, double> TimeSeriesChart::AutoScrollWindow(double xLatest, doub
     return {lo, hi};
 }
 
+namespace {
+
+// Writes the X window straight into the axis. Deliberately NOT
+// ImPlot::SetupAxisLimits(…, ImPlotCond_Always): ImPlot treats an Always range as locked
+// for input (ImPlotAxis::IsRangeLocked → IsInputLocked), so a window driven that way can
+// never be wheel-zoomed or dragged — while following, the wheel did nothing at all until
+// this went in directly, and only a real wheel event in the tests showed it (a test that
+// injects the zoomed range cannot see an input lock). RangeCond is left as Once, the state
+// the widget's own seeded range leaves. Call it before the setup phase locks (SetupFinish
+// refreshes the transforms); SetRange refreshes them itself, so a later call still renders
+// correctly.
+void SetXWindowDirect(double lo, double hi) {
+    ImPlotAxis& ax = ImPlot::GetCurrentContext()->CurrentPlot->Axes[ImAxis_X1];
+    ax.SetRange(lo, hi);
+    ax.HasRange = true;
+    ax.RangeCond = ImPlotCond_Once;
+}
+
+} // namespace
+
 void TimeSeriesChart::ApplyAutoScroll(double inMin, double inMax, bool skipThisFrame) {
     // Latest X over the visible series (legend-hidden ones do not count, as for the fit).
     double xLatest = 0.0;
@@ -399,7 +419,7 @@ void TimeSeriesChart::ApplyAutoScroll(double inMin, double inMax, bool skipThisF
     const auto [lo, hi] = AutoScrollWindow(xLatest, span, autoScrollAnchor_, xRangeSet_, xMin_, xMax_);
     if (!(hi > lo))
         return;
-    ImPlot::SetupAxisLimits(ImAxis_X1, lo, hi, ImPlotCond_Always);
+    SetXWindowDirect(lo, hi);
     autoSetMin_ = lo;
     autoSetMax_ = hi;
     autoScrollArmed_ = true;
@@ -449,8 +469,8 @@ void TimeSeriesChart::Render() {
         if (ImPlot::BeginPlot(GetName().c_str(), ImVec2(-1, -1), plotFlags)) {
             // X range as the previous frame left it, user pan/zoom included (ImPlot applies
             // input to the axis range inside EndPlot). Captured before any Setup call: the
-            // public getters lock the setup phase, and the Always limits declared below
-            // overwrite the range. Auto-scroll classifies user input from it.
+            // public getters lock the setup phase, and the keyboard override / follow window
+            // written below overwrite the range. Auto-scroll classifies user input from it.
             const ImPlotRange& incomingX =
                 ImPlot::GetCurrentContext()->CurrentPlot->Axes[ImAxis_X1].Range;
             const double inXMin = incomingX.Min, inXMax = incomingX.Max;

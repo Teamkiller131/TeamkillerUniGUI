@@ -228,9 +228,9 @@ public:
                                                 double step, int maxTicks);
 
     /// Follow-the-latest X scrolling (opt-in, trading-chart style). While on, the newest
-    /// point of the visible series is pinned at `ratio` of the axis width — 0.8 by
-    /// default, so the right-hand end of the curves sits 4/5 of the way across and the
-    /// last fifth stays empty as looking-ahead room — and the window slides as data
+    /// point of the visible series is pinned at `ratio` of the axis width — 0.9 by
+    /// default, so the right-hand end of the curves sits 9/10 of the way across and the
+    /// last tenth stays empty as looking-ahead room — and the window slides as data
     /// arrives. A Y range-fit (SetYRangeFit) follows the sliding window by itself.
     ///
     /// The window keeps its width (SetAutoScrollSpan). Wheel zoom still works while
@@ -242,7 +242,9 @@ public:
     ///
     /// The window never leaves the configured X range (SetXAxisRange): early in a
     /// session it is held at the range start and the latest point travels left→right
-    /// until it reaches the anchor; only then does the window start sliding.
+    /// until it reaches the anchor; only then does the window start sliding. Near the
+    /// close it is held at the range end instead, and the latest point drifts right
+    /// towards the edge (no room past 15:00 to scroll into).
     void SetAutoScrollEnabled(bool on);
     bool AutoScrollEnabled() const { return autoScroll_; }
     /// True while the user dragged away from the follow position.
@@ -253,7 +255,7 @@ public:
     /// the user has when the feature is switched on. Re-applied on every (re)enable; a
     /// wheel zoom made while following is the working width until then.
     void SetAutoScrollSpan(double span) { autoScrollSpan_ = span > 0.0 ? span : 0.0; }
-    /// Where the latest point sits across the axis: strictly inside (0, 1). Default 0.8.
+    /// Where the latest point sits across the axis: strictly inside (0, 1). Default 0.9.
     void SetAutoScrollAnchor(double ratio);
     /// The X range the axis actually showed over the last frame (the sliding window
     /// while following, the user's pan/zoom, or the configured range) — `{0, 0}` before
@@ -517,7 +519,7 @@ private:
     bool autoScrollPaused_ = false;  // the user dragged away; ResumeAutoScroll / drag back ends it
     bool autoScrollArmed_ = false;   // we forced the X window last frame → a different incoming range is user input
     double autoScrollSpan_ = 0.0;    // 0 = start from the current zoom on enable
-    double autoScrollAnchor_ = 0.8;  // latest point position across the axis
+    double autoScrollAnchor_ = 0.9;  // latest point position across the axis
     double autoSpanCur_ = 0.0;       // working width: the explicit span, else the zoom picked up on enable / by wheel
     double autoSetMin_ = 0.0, autoSetMax_ = 0.0; // the window forced last frame (input detection)
     /// Anchors the X window on the latest point, or classifies last frame's user input

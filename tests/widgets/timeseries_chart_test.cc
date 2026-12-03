@@ -587,6 +587,55 @@ protected:
 
     std::pair<double, double> SeenX() const { return chart_->GetXAxisRange(); }
 
+    // ── Real input path ────────────────────────────────────────────────────────
+    // The injected-range Frame(&lo, &hi) above models what ImPlot does to the axis range
+    // after a gesture — but only a real wheel/drag proves ImPlot accepts the gesture at
+    // all: an axis whose limits were set with ImPlotCond_Always is input-locked in ImPlot
+    // and silently ignores both. These drive ImGui's IO queue like a user would.
+
+    // Centre of the plot area (valid after at least one frame).
+    ImVec2 PlotCenter() const {
+        ImPlotPlot* plot = ImPlot::GetCurrentContext()->Plots.TryGetMapData(0);
+        return ImVec2((plot->PlotRect.Min.x + plot->PlotRect.Max.x) * 0.5f,
+                      (plot->PlotRect.Min.y + plot->PlotRect.Max.y) * 0.5f);
+    }
+    static double Width(const std::pair<double, double>& w) { return w.second - w.first; }
+    // Where `x` sits across the window, 0..1.
+    static double Pos(const std::pair<double, double>& w, double x) { return (x - w.first) / Width(w); }
+    void Hover(ImVec2 p) {
+        ImGui::GetIO().AddMousePosEvent(p.x, p.y);
+        Frame();
+    }
+    void Wheel(float dy) {
+        ImGui::GetIO().AddMouseWheelEvent(0.0f, dy);
+        Frame();
+    }
+    // Press at screen x `fromX` (plot row), move to `toX`, release — both inside the display.
+    void Drag(float fromX, float toX) {
+        ImGuiIO& io = ImGui::GetIO();
+        const float y = PlotCenter().y;
+        io.AddMousePosEvent(fromX, y);
+        Frame();
+        io.AddMouseButtonEvent(0, true);
+        Frame();
+        io.AddMousePosEvent(toX, y);
+        Frame();
+        Frame();
+        io.AddMouseButtonEvent(0, false);
+        Frame();
+    }
+    // Following on a 2000-wide window over series "A" ending at 6000.
+    void FollowAt6000() {
+        SetLine(6000.0);
+        chart_->SetAutoScrollSpan(2000.0);
+        chart_->SetAutoScrollEnabled(true);
+        Frame();
+        Frame();
+        // 6000 − 0.9·2000 = 4200, with 200 of look-ahead room on the right.
+        EXPECT_NEAR(SeenX().first, 4200.0, 1e-6);
+        EXPECT_NEAR(SeenX().second, 6200.0, 1e-6);
+    }
+
     std::unique_ptr<TimeSeriesChart> chart_;
     int a_ = -1;
 };
@@ -598,7 +647,8 @@ void ExpectWindow(const std::pair<double, double>& seen, double lo, double hi) {
 } // namespace
 
 TEST(TimeSeriesChartTest, AutoScrollWindow_PutsLatestAtTheRatio) {
-    // No domain: [400 − 0.8·200, 400 + 0.2·200]
+    // No domain: [400 − ratio·200, 400 + (1 − ratio)·200]
+    ExpectWindow(TimeSeriesChart::AutoScrollWindow(400.0, 200.0, 0.9, false, 0, 0), 220.0, 420.0);
     ExpectWindow(TimeSeriesChart::AutoScrollWindow(400.0, 200.0, 0.8, false, 0, 0), 240.0, 440.0);
     ExpectWindow(TimeSeriesChart::AutoScrollWindow(400.0, 200.0, 0.5, false, 0, 0), 300.0, 500.0);
 }
@@ -635,14 +685,14 @@ TEST_F(AutoScrollFrameTest, OffByDefault_TheConfiguredRangeStays) {
     EXPECT_FALSE(chart_->AutoScrollPaused());
 }
 
-TEST_F(AutoScrollFrameTest, Enabled_LatestPointSitsAtFourFifths) {
+TEST_F(AutoScrollFrameTest, Enabled_LatestPointSitsAtNineTenths) {
     SetLine(4000.0);
     chart_->SetAutoScrollSpan(2000.0);
     chart_->SetAutoScrollEnabled(true);
     Frame();
     Frame();
-    // 4000 − 0.8·2000 = 2400; the last fifth (4400 − 4000) stays empty.
-    ExpectWindow(SeenX(), 2400.0, 4400.0);
+    // 4000 − 0.9·2000 = 2200; the last tenth (4200 − 4000) stays empty.
+    ExpectWindow(SeenX(), 2200.0, 4200.0);
     EXPECT_FALSE(chart_->AutoScrollPaused());
 }
 
@@ -663,15 +713,15 @@ TEST_F(AutoScrollFrameTest, NewData_SlidesTheWindow) {
     chart_->SetAutoScrollEnabled(true);
     Frame();
     Frame();
-    ExpectWindow(SeenX(), 2400.0, 4400.0);
+    ExpectWindow(SeenX(), 2200.0, 4200.0);
     SetLine(6000.0);
     Frame();
     Frame();
-    ExpectWindow(SeenX(), 4400.0, 6400.0);
+    ExpectWindow(SeenX(), 4200.0, 6200.0);
     SetLine(7000.0);
     Frame();
     Frame();
-    ExpectWindow(SeenX(), 5400.0, 7400.0);
+    ExpectWindow(SeenX(), 5200.0, 7200.0);
 }
 
 TEST_F(AutoScrollFrameTest, EndOfSession_WindowHeldAtTheClose) {
@@ -689,18 +739,81 @@ TEST_F(AutoScrollFrameTest, WheelZoom_KeepsTheNewWidthAndStaysAnchored) {
     chart_->SetAutoScrollEnabled(true);
     Frame();
     Frame();
-    ExpectWindow(SeenX(), 4400.0, 6400.0);
+    ExpectWindow(SeenX(), 4200.0, 6200.0);
     // The user zooms in to a width of 1000 around where the mouse happens to be
-    // ([5000, 6000]): the width is adopted, the latest point re-pinned at 4/5.
+    // ([5000, 6000]): the width is adopted, the latest point re-pinned at 9/10.
     const double zLo = 5000.0, zHi = 6000.0;
     Frame(&zLo, &zHi);
-    ExpectWindow(SeenX(), 5200.0, 6200.0);
+    ExpectWindow(SeenX(), 5100.0, 6100.0);
     EXPECT_FALSE(chart_->AutoScrollPaused());
     // …and later data still slides the narrower window.
     SetLine(7000.0);
     Frame();
     Frame();
-    ExpectWindow(SeenX(), 6200.0, 7200.0);
+    ExpectWindow(SeenX(), 6100.0, 7100.0);
+}
+
+// Real wheel events while following. The window is written into the axis directly for
+// exactly this reason: with ImPlot::SetupAxisLimits(…, ImPlotCond_Always) the X axis is
+// input-locked in ImPlot and the wheel did nothing at all (caught only by this test —
+// the injected-range tests above cannot see an input lock).
+TEST_F(AutoScrollFrameTest, RealWheel_WhileFollowing_ZoomsAndKeepsFollowing) {
+    FollowAt6000();
+    Hover(PlotCenter());
+    const double w0 = Width(SeenX());
+    Wheel(1.0f); // zoom in
+    Frame();
+    const std::pair<double, double> in = SeenX();
+    EXPECT_LT(Width(in), w0 * 0.95) << "wheel-in must narrow the window, got " << in.first << ".."
+                                    << in.second;
+    EXPECT_NEAR(Pos(in, 6000.0), 0.9, 1e-3); // still pinned at the anchor
+    EXPECT_FALSE(chart_->AutoScrollPaused());
+    Wheel(-1.0f); // zoom out
+    Frame();
+    const std::pair<double, double> out = SeenX();
+    EXPECT_GT(Width(out), Width(in) * 1.05) << "wheel-out must widen the window, got " << out.first
+                                            << ".." << out.second;
+    EXPECT_NEAR(Pos(out, 6000.0), 0.9, 1e-3);
+    EXPECT_FALSE(chart_->AutoScrollPaused());
+    // The zoomed width is the working width: new data slides a window that size.
+    const double wZoomed = Width(out);
+    SetLine(7000.0);
+    Frame();
+    Frame();
+    EXPECT_NEAR(Width(SeenX()), wZoomed, 1e-6);
+    EXPECT_NEAR(Pos(SeenX(), 7000.0), 0.9, 1e-3);
+}
+
+// Real drag while following: the view moves with the mouse (the X axis is not pan-locked),
+// the follow pauses, and dragging back to the follow position resumes.
+TEST_F(AutoScrollFrameTest, RealDrag_WhileFollowing_PausesThenResumesWhenDraggedBack) {
+    FollowAt6000();
+    const ImRect rect = ImPlot::GetCurrentContext()->Plots.TryGetMapData(0)->PlotRect;
+    // Dragging the plot to the right pulls earlier data into view (the window moves left).
+    Drag(PlotCenter().x, PlotCenter().x + 40.0f);
+    Frame();
+    const std::pair<double, double> dragged = SeenX();
+    EXPECT_NEAR(Width(dragged), 2000.0, 1.0) << "a drag keeps the width, got " << dragged.first
+                                             << ".." << dragged.second;
+    EXPECT_LT(dragged.first, 4100.0) << "dragging right must move the window to earlier data, got "
+                                     << dragged.first;
+    EXPECT_TRUE(chart_->AutoScrollPaused());
+    // New data must not yank the view back while paused.
+    SetLine(7000.0);
+    Frame();
+    Frame();
+    ExpectWindow(SeenX(), dragged.first, dragged.second);
+    EXPECT_TRUE(chart_->AutoScrollPaused());
+    // Dragging left again (pressed near the right edge so the gesture stays on screen): once
+    // the right edge is back at the follow position (7000 + 0.1·2000 = 7200) the follow
+    // resumes and re-anchors.
+    const double pxToX = 2000.0 / rect.GetWidth();
+    const double needX = 7200.0 - dragged.second + 20.0 * pxToX; // 20 px past the threshold
+    const float fromX = rect.Max.x - 20.0f;
+    Drag(fromX, fromX - static_cast<float>(needX / pxToX));
+    Frame();
+    ASSERT_FALSE(chart_->AutoScrollPaused());
+    ExpectWindow(SeenX(), 5200.0, 7200.0);
 }
 
 TEST_F(AutoScrollFrameTest, ZoomOut_IsCappedAtTheConfiguredRange) {
@@ -721,7 +834,7 @@ TEST_F(AutoScrollFrameTest, Drag_PausesUntilDraggedBackToTheFollowPosition) {
     chart_->SetAutoScrollEnabled(true);
     Frame();
     Frame();
-    ExpectWindow(SeenX(), 4400.0, 6400.0);
+    ExpectWindow(SeenX(), 4200.0, 6200.0);
     // Drag left to look at the morning: the view stays where the user put it.
     const double pLo = 3000.0, pHi = 5000.0;
     Frame(&pLo, &pHi);
@@ -734,15 +847,15 @@ TEST_F(AutoScrollFrameTest, Drag_PausesUntilDraggedBackToTheFollowPosition) {
     Frame();
     ExpectWindow(SeenX(), 3000.0, 5000.0);
     EXPECT_TRUE(chart_->AutoScrollPaused());
-    // Right edge 100 s short of the follow position (7000 + 0.2·2000) is not enough.
-    const double rLo = 5300.0, rHi = 7300.0;
+    // Right edge 100 s short of the follow position (7000 + 0.1·2000 = 7200) is not enough.
+    const double rLo = 5100.0, rHi = 7100.0;
     Frame(&rLo, &rHi);
     EXPECT_TRUE(chart_->AutoScrollPaused());
     // Right edge reaching the follow position resumes: re-anchored on the latest (7000).
-    const double bLo = 5400.0, bHi = 7400.0;
+    const double bLo = 5200.0, bHi = 7200.0;
     Frame(&bLo, &bHi);
     EXPECT_FALSE(chart_->AutoScrollPaused());
-    ExpectWindow(SeenX(), 5400.0, 7400.0);
+    ExpectWindow(SeenX(), 5200.0, 7200.0);
 }
 
 TEST_F(AutoScrollFrameTest, ResumeAutoScroll_ReanchorsImmediately) {
@@ -758,7 +871,7 @@ TEST_F(AutoScrollFrameTest, ResumeAutoScroll_ReanchorsImmediately) {
     chart_->ResumeAutoScroll();
     Frame();
     EXPECT_FALSE(chart_->AutoScrollPaused());
-    ExpectWindow(SeenX(), 4400.0, 6400.0);
+    ExpectWindow(SeenX(), 4200.0, 6200.0);
 }
 
 TEST_F(AutoScrollFrameTest, HiddenSeries_DoesNotDriveTheAnchor) {
@@ -772,7 +885,7 @@ TEST_F(AutoScrollFrameTest, HiddenSeries_DoesNotDriveTheAnchor) {
     Frame();
     Frame();
     Frame();
-    ExpectWindow(SeenX(), 7400.0, 9400.0); // B's end drives the anchor while shown
+    ExpectWindow(SeenX(), 7200.0, 9200.0); // B's end drives the anchor while shown
     ImPlotContext* ctx = ImPlot::GetCurrentContext();
     ImPlotPlot* plot = ctx->Plots.TryGetMapData(0);
     ASSERT_NE(plot, nullptr);
@@ -781,7 +894,7 @@ TEST_F(AutoScrollFrameTest, HiddenSeries_DoesNotDriveTheAnchor) {
     itemB->Show = false; // the legend click
     Frame();
     Frame();
-    ExpectWindow(SeenX(), 2400.0, 4400.0); // now A's end does
+    ExpectWindow(SeenX(), 2200.0, 4200.0); // now A's end does
 }
 
 TEST_F(AutoScrollFrameTest, ToggledOff_LeavesTheViewWhereItIs) {
@@ -790,17 +903,17 @@ TEST_F(AutoScrollFrameTest, ToggledOff_LeavesTheViewWhereItIs) {
     chart_->SetAutoScrollEnabled(true);
     Frame();
     Frame();
-    ExpectWindow(SeenX(), 4400.0, 6400.0);
+    ExpectWindow(SeenX(), 4200.0, 6200.0);
     chart_->SetAutoScrollEnabled(false);
     SetLine(7000.0);
     Frame();
     Frame();
-    ExpectWindow(SeenX(), 4400.0, 6400.0); // no longer following
+    ExpectWindow(SeenX(), 4200.0, 6200.0); // no longer following
     // Re-enabled: the explicit span is re-applied on the current latest point.
     chart_->SetAutoScrollEnabled(true);
     Frame();
     Frame();
-    ExpectWindow(SeenX(), 5400.0, 7400.0);
+    ExpectWindow(SeenX(), 5200.0, 7200.0);
 }
 
 TEST_F(AutoScrollFrameTest, NoSpanGiven_StartsFromTheZoomInView) {
@@ -812,7 +925,7 @@ TEST_F(AutoScrollFrameTest, NoSpanGiven_StartsFromTheZoomInView) {
     chart_->SetAutoScrollEnabled(true);
     Frame();
     Frame();
-    ExpectWindow(SeenX(), 1200.0, 7200.0); // 6000 − 0.8·6000
+    ExpectWindow(SeenX(), 600.0, 6600.0); // 6000 − 0.9·6000
 }
 
 TEST_F(AutoScrollFrameTest, Anchor_IsConfigurable) {
@@ -823,6 +936,39 @@ TEST_F(AutoScrollFrameTest, Anchor_IsConfigurable) {
     Frame();
     Frame();
     ExpectWindow(SeenX(), 5000.0, 7000.0);
+}
+
+// A keyboard pan applies through ImPlotCond_Always for one frame; the widget's own Once seed
+// clears that state next frame, so the mouse must still be able to zoom afterwards — real
+// keys, then a real wheel (guards the input-lock regression the wheel test above caught).
+TEST_F(AutoScrollFrameTest, KeyboardPan_DoesNotLockMouseInput) {
+    SetLine(6000.0);
+    Frame();
+    Frame();
+    ImGuiIO& io = ImGui::GetIO();
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    // A click gives the plot keyboard focus, as it would for a user.
+    const ImVec2 c = PlotCenter();
+    io.AddMousePosEvent(c.x, c.y);
+    Frame();
+    io.AddMouseButtonEvent(0, true);
+    Frame();
+    io.AddMouseButtonEvent(0, false);
+    Frame();
+    Frame();
+    const double w0 = Width(SeenX());
+    io.AddKeyEvent(ImGuiKey_LeftArrow, true);
+    Frame();
+    io.AddKeyEvent(ImGuiKey_LeftArrow, false);
+    Frame();
+    Frame();
+    // Left = pan 10% of the visible span towards earlier data; width unchanged.
+    EXPECT_NEAR(SeenX().first, -0.1 * w0, 1.0);
+    EXPECT_NEAR(Width(SeenX()), w0, 1.0);
+    // …and the mouse still zooms afterwards.
+    Wheel(1.0f);
+    Frame();
+    EXPECT_LT(Width(SeenX()), w0 * 0.95);
 }
 
 // ── Session-aligned X ticks (pure MakeSessionTicks math) ──────────────────────
