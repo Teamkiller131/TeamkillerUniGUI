@@ -48,6 +48,22 @@
   fit paths now ignore hidden series and hidden reference lines; with everything
   hidden the last range is held instead of snapping to ImPlot's empty auto-fit.
 
+### Added
+- **TimeSeriesChart: time-axis auto-scroll (follow the latest point).**
+  `SetAutoScrollEnabled(true)` keeps the newest point pinned at a fixed fraction of the
+  X axis — `SetAutoScrollAnchor(ratio)`, default 0.8 — and shifts the window forward as
+  data arrives, so a live chart shows "the last while" instead of compressing the whole
+  session into one plot. The window width is `SetAutoScrollSpan(seconds)` until the user
+  zooms; after a wheel zoom the new width is kept and the view re-anchors. Dragging the
+  plot pauses following (`AutoScrollPaused()`); it resumes by itself when the view is
+  dragged back so its right edge reaches the follow position, or immediately through
+  `ResumeAutoScroll()`. The window never leaves the configured `SetXAxisRange` domain
+  (early in the session it starts at the domain's left edge; at the end it stops at the
+  right edge). Series hidden through the legend do not drive the anchor. `GetXAxisRange()`
+  returns the window the last frame showed; `AutoScrollWindow()` is the pure window
+  computation (unit-tested on its own). Off by default; nothing changes for callers
+  that never enable it.
+
 ## [4.9.1] - 2026-08-14
 
 ### Added

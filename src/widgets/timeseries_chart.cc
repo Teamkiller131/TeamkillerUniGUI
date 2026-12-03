@@ -49,6 +49,22 @@ void TimeSeriesChart::SetYAxisRange(double min, double max) {
     yMin_ = min;
     yMax_ = max;
 }
+void TimeSeriesChart::SetAutoScrollEnabled(bool on) {
+    // Apps re-assert the toggle every frame: only an actual change resets the follow.
+    if (on == autoScroll_)
+        return;
+    autoScroll_ = on;
+    autoScrollPaused_ = false;
+    autoScrollArmed_ = false;
+    autoSpanCur_ = 0.0; // picked afresh (explicit span, else the zoom in view) on the first anchored frame
+}
+void TimeSeriesChart::ResumeAutoScroll() {
+    autoScrollPaused_ = false;
+    autoScrollArmed_ = false;
+}
+void TimeSeriesChart::SetAutoScrollAnchor(double ratio) {
+    autoScrollAnchor_ = (std::isfinite(ratio) && ratio > 0.0 && ratio < 1.0) ? ratio : 0.8;
+}
 void TimeSeriesChart::SetXAxisRange(double min, double max) {
     xRangeSet_ = true;
     xMin_ = min;
@@ -310,6 +326,85 @@ void TimeSeriesChart::DrawLatestValues() {
     dl->PopClipRect();
 }
 
+std::pair<double, double> TimeSeriesChart::AutoScrollWindow(double xLatest, double span,
+                                                            double ratio, bool hasDomain,
+                                                            double domainMin, double domainMax) {
+    if (!(span > 0.0) || !(ratio > 0.0 && ratio < 1.0))
+        return {0.0, 0.0};
+    double lo = xLatest - ratio * span;
+    double hi = lo + span;
+    if (hasDomain && domainMax > domainMin) {
+        if (span >= domainMax - domainMin)
+            return {domainMin, domainMin + span}; // wider than the domain: pin to its start
+        if (lo < domainMin) {
+            hi += domainMin - lo;
+            lo = domainMin;
+        }
+        if (hi > domainMax) {
+            lo -= hi - domainMax;
+            hi = domainMax;
+        }
+    }
+    return {lo, hi};
+}
+
+void TimeSeriesChart::ApplyAutoScroll(double inMin, double inMax, bool skipThisFrame) {
+    // Latest X over the visible series (legend-hidden ones do not count, as for the fit).
+    double xLatest = 0.0;
+    bool hasLatest = false;
+    for (size_t i = 0; i < series_.size(); ++i) {
+        if (i < legendHidden_.size() && legendHidden_[i])
+            continue;
+        double x = 0.0;
+        float v = 0.0f;
+        if (LatestPoint(series_[i].points, x, v) && (!hasLatest || x > xLatest)) {
+            xLatest = x;
+            hasLatest = true;
+        }
+    }
+
+    // What became of the window we forced last frame? ImPlot applied the user's gestures
+    // to the axis range inside EndPlot, so a range other than the one we set is input:
+    // a different width is a zoom (keep it), the same width moved sideways is a pan.
+    const double setSpan = autoSetMax_ - autoSetMin_;
+    if (autoScrollArmed_ && setSpan > 0.0 && !skipThisFrame) {
+        const double inSpan = inMax - inMin;
+        const double eps = 1e-6 * setSpan;
+        if (inSpan > 0.0 && std::fabs(inSpan - setSpan) > eps) {
+            autoSpanCur_ = inSpan;
+            autoScrollArmed_ = false; // re-anchor below with the new width
+        } else if (std::fabs(inMin - autoSetMin_) > eps) {
+            autoScrollPaused_ = true; // the user is looking somewhere else
+        }
+    }
+    if (autoScrollPaused_) {
+        // Resumes once the view's right edge is back at (or past) the follow position.
+        const double followRight = xLatest + (1.0 - autoScrollAnchor_) * autoSpanCur_;
+        if (hasLatest && autoSpanCur_ > 0.0 && inMax >= followRight - 0.02 * autoSpanCur_) {
+            autoScrollPaused_ = false;
+            autoScrollArmed_ = false;
+        } else {
+            return;
+        }
+    }
+    if (!hasLatest)
+        return;
+    if (!(autoSpanCur_ > 0.0))
+        autoSpanCur_ = autoScrollSpan_ > 0.0 ? autoScrollSpan_ : inMax - inMin;
+    if (!(autoSpanCur_ > 0.0))
+        return;
+    double span = autoSpanCur_;
+    if (xRangeSet_ && xMax_ > xMin_)
+        span = std::min(span, xMax_ - xMin_); // never wider than the configured range
+    const auto [lo, hi] = AutoScrollWindow(xLatest, span, autoScrollAnchor_, xRangeSet_, xMin_, xMax_);
+    if (!(hi > lo))
+        return;
+    ImPlot::SetupAxisLimits(ImAxis_X1, lo, hi, ImPlotCond_Always);
+    autoSetMin_ = lo;
+    autoSetMax_ = hi;
+    autoScrollArmed_ = true;
+}
+
 void TimeSeriesChart::Render() {
     if (!IsVisible())
         return;
@@ -351,10 +446,17 @@ void TimeSeriesChart::Render() {
     bool plotHovered = false;
     bool plotFocused = false;
     ImVec2 plotRectMin, plotRectMax;
-    if (ImPlot::BeginPlot(GetName().c_str(), ImVec2(-1, -1), plotFlags)) {
-        // The plot frame is the last-added item here — capture nav focus + rect
-        // for the keyboard layer and the focus ring.
-        plotFocused = ImGui::IsItemFocused();
+        if (ImPlot::BeginPlot(GetName().c_str(), ImVec2(-1, -1), plotFlags)) {
+            // X range as the previous frame left it, user pan/zoom included (ImPlot applies
+            // input to the axis range inside EndPlot). Captured before any Setup call: the
+            // public getters lock the setup phase, and the Always limits declared below
+            // overwrite the range. Auto-scroll classifies user input from it.
+            const ImPlotRange& incomingX =
+                ImPlot::GetCurrentContext()->CurrentPlot->Axes[ImAxis_X1].Range;
+            const double inXMin = incomingX.Min, inXMax = incomingX.Max;
+            // The plot frame is the last-added item here — capture nav focus + rect
+            // for the keyboard layer and the focus ring.
+            plotFocused = ImGui::IsItemFocused();
         const ImGuiID plotId = ImGui::GetItemID();
         plotRectMin = ImGui::GetItemRectMin();
         plotRectMax = ImGui::GetItemRectMax();
@@ -392,10 +494,16 @@ void TimeSeriesChart::Render() {
                                     ImPlotCond_Once);
         // Apply a keyboard pan/zoom computed last frame (one-frame override, the
         // same mechanism as the min-span floor below).
+        const bool kbLimPending = xLimPending_;
         if (xLimPending_) {
             ImPlot::SetupAxisLimits(ImAxis_X1, pendXMin_, pendXMax_, ImPlotCond_Always);
             xLimPending_ = false;
         }
+        // Follow-the-latest scrolling. A keyboard pan/zoom requested for this frame is
+        // user input too: let it land unopposed, and the next frame classifies it (pan →
+        // pause, zoom → adopt the width) exactly like a mouse gesture.
+        if (autoScroll_)
+            ApplyAutoScroll(inXMin, inXMax, kbLimPending);
         // Explicit X tick step — keyed off the *visible* X window cached from the
         // previous frame (lastXMin_/lastXMax_), so after pan/zoom the ticks follow the
         // view instead of marching off it. Same guards as the Y ticks (budget + multiply).

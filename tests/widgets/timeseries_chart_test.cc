@@ -532,6 +532,299 @@ TEST(TimeSeriesChartTest, LatestPoint_EmptySeries_IsNoValue) {
     EXPECT_FALSE(TimeSeriesChart::LatestPoint(pts, x, v));
 }
 
+// ── Auto-scroll: the latest point pinned at 4/5 of the axis (headless frames) ──────
+// A trader switches it on to watch the right-hand end of the curves without the window
+// wandering: the newest point sits at `ratio` of the width (0.8) and the window slides as
+// data arrives. Gestures are injected through ImPlot::SetNextAxesLimits — the same knob
+// ImPlot's wheel-zoom and drag-pan turn internally. A session axis [0, 14400] stands in
+// for the trading day (09:30–15:00, lunch collapsed).
+
+namespace {
+
+class AutoScrollFrameTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        IMGUI_CHECKVERSION();
+        ImGui::CreateContext();
+        ImPlot::CreateContext();
+        ImGui::GetIO().DisplaySize = ImVec2(800, 600);
+        ImGui::GetIO().Fonts->Build();
+        chart_ = std::make_unique<TimeSeriesChart>("autoscroll");
+        chart_->SetXAxisRange(0.0, 14400.0);
+        TimeSeriesDef defA; // labelled: two series must not share one ImPlot item
+        defA.label = "A";
+        a_ = chart_->AddSeries(defA); // replaced by each test through SetLine()
+    }
+    void TearDown() override {
+        chart_.reset();
+        ImPlot::DestroyContext();
+        ImGui::DestroyContext();
+    }
+
+    // Series "A": points from 1000 up to `xMax` every 100 (y = x).
+    void SetLine(double xMax, int id = -1) {
+        std::vector<double> xs, ys;
+        for (double x = 1000.0; x <= xMax; x += 100.0) {
+            xs.push_back(x);
+            ys.push_back(x);
+        }
+        chart_->SetSeriesData(id < 0 ? a_ : id, xs, ys);
+    }
+
+    // Render one frame; `xLo/xHi` (both non-null) inject the X range for this frame —
+    // the equivalent of the user zooming/panning between frames.
+    void Frame(const double* xLo = nullptr, const double* xHi = nullptr) {
+        if (xLo && xHi)
+            ImPlot::SetNextAxesLimits(*xLo, *xHi, 0.0, 1.0, ImGuiCond_Always);
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(0, 0));
+        ImGui::SetNextWindowSize(ImVec2(800, 600));
+        ImGui::Begin("host");
+        chart_->Render();
+        ImGui::End();
+        ImGui::Render();
+    }
+
+    std::pair<double, double> SeenX() const { return chart_->GetXAxisRange(); }
+
+    std::unique_ptr<TimeSeriesChart> chart_;
+    int a_ = -1;
+};
+
+void ExpectWindow(const std::pair<double, double>& seen, double lo, double hi) {
+    EXPECT_NEAR(seen.first, lo, 1e-6);
+    EXPECT_NEAR(seen.second, hi, 1e-6);
+}
+} // namespace
+
+TEST(TimeSeriesChartTest, AutoScrollWindow_PutsLatestAtTheRatio) {
+    // No domain: [400 − 0.8·200, 400 + 0.2·200]
+    ExpectWindow(TimeSeriesChart::AutoScrollWindow(400.0, 200.0, 0.8, false, 0, 0), 240.0, 440.0);
+    ExpectWindow(TimeSeriesChart::AutoScrollWindow(400.0, 200.0, 0.5, false, 0, 0), 300.0, 500.0);
+}
+
+TEST(TimeSeriesChartTest, AutoScrollWindow_EarlyInSession_HeldAtTheDomainStart) {
+    // Raw window [-60, 140] would show before the open: shifted right to start at 0.
+    ExpectWindow(TimeSeriesChart::AutoScrollWindow(100.0, 200.0, 0.8, true, 0.0, 1000.0), 0.0, 200.0);
+}
+
+TEST(TimeSeriesChartTest, AutoScrollWindow_LateInSession_HeldAtTheDomainEnd) {
+    // Raw [8230, 8430] would run past the close: shifted left to end at 8400.
+    ExpectWindow(TimeSeriesChart::AutoScrollWindow(8390.0, 200.0, 0.8, true, 0.0, 8400.0), 8200.0,
+                 8400.0);
+}
+
+TEST(TimeSeriesChartTest, AutoScrollWindow_WiderThanDomain_PinnedToItsStart) {
+    ExpectWindow(TimeSeriesChart::AutoScrollWindow(500.0, 2000.0, 0.8, true, 0.0, 1000.0), 0.0,
+                 2000.0);
+}
+
+TEST(TimeSeriesChartTest, AutoScrollWindow_InvalidInputs_ReturnsZero) {
+    ExpectWindow(TimeSeriesChart::AutoScrollWindow(400.0, 0.0, 0.8, false, 0, 0), 0.0, 0.0);
+    ExpectWindow(TimeSeriesChart::AutoScrollWindow(400.0, -5.0, 0.8, false, 0, 0), 0.0, 0.0);
+    ExpectWindow(TimeSeriesChart::AutoScrollWindow(400.0, 200.0, 1.0, false, 0, 0), 0.0, 0.0);
+    ExpectWindow(TimeSeriesChart::AutoScrollWindow(400.0, 200.0, 0.0, false, 0, 0), 0.0, 0.0);
+}
+
+TEST_F(AutoScrollFrameTest, OffByDefault_TheConfiguredRangeStays) {
+    SetLine(4000.0);
+    Frame();
+    Frame();
+    ExpectWindow(SeenX(), 0.0, 14400.0);
+    EXPECT_FALSE(chart_->AutoScrollEnabled());
+    EXPECT_FALSE(chart_->AutoScrollPaused());
+}
+
+TEST_F(AutoScrollFrameTest, Enabled_LatestPointSitsAtFourFifths) {
+    SetLine(4000.0);
+    chart_->SetAutoScrollSpan(2000.0);
+    chart_->SetAutoScrollEnabled(true);
+    Frame();
+    Frame();
+    // 4000 − 0.8·2000 = 2400; the last fifth (4400 − 4000) stays empty.
+    ExpectWindow(SeenX(), 2400.0, 4400.0);
+    EXPECT_FALSE(chart_->AutoScrollPaused());
+}
+
+TEST_F(AutoScrollFrameTest, Enabled_EarlySession_WindowHeldAtTheOpen) {
+    SetLine(1000.0);
+    chart_->SetAutoScrollSpan(2000.0);
+    chart_->SetAutoScrollEnabled(true);
+    Frame();
+    Frame();
+    // Nothing exists before 09:30: the window starts there and the latest point (1000)
+    // travels right until it reaches the anchor.
+    ExpectWindow(SeenX(), 0.0, 2000.0);
+}
+
+TEST_F(AutoScrollFrameTest, NewData_SlidesTheWindow) {
+    SetLine(4000.0);
+    chart_->SetAutoScrollSpan(2000.0);
+    chart_->SetAutoScrollEnabled(true);
+    Frame();
+    Frame();
+    ExpectWindow(SeenX(), 2400.0, 4400.0);
+    SetLine(6000.0);
+    Frame();
+    Frame();
+    ExpectWindow(SeenX(), 4400.0, 6400.0);
+    SetLine(7000.0);
+    Frame();
+    Frame();
+    ExpectWindow(SeenX(), 5400.0, 7400.0);
+}
+
+TEST_F(AutoScrollFrameTest, EndOfSession_WindowHeldAtTheClose) {
+    SetLine(14390.0);
+    chart_->SetAutoScrollSpan(2000.0);
+    chart_->SetAutoScrollEnabled(true);
+    Frame();
+    Frame();
+    ExpectWindow(SeenX(), 12400.0, 14400.0);
+}
+
+TEST_F(AutoScrollFrameTest, WheelZoom_KeepsTheNewWidthAndStaysAnchored) {
+    SetLine(6000.0);
+    chart_->SetAutoScrollSpan(2000.0);
+    chart_->SetAutoScrollEnabled(true);
+    Frame();
+    Frame();
+    ExpectWindow(SeenX(), 4400.0, 6400.0);
+    // The user zooms in to a width of 1000 around where the mouse happens to be
+    // ([5000, 6000]): the width is adopted, the latest point re-pinned at 4/5.
+    const double zLo = 5000.0, zHi = 6000.0;
+    Frame(&zLo, &zHi);
+    ExpectWindow(SeenX(), 5200.0, 6200.0);
+    EXPECT_FALSE(chart_->AutoScrollPaused());
+    // …and later data still slides the narrower window.
+    SetLine(7000.0);
+    Frame();
+    Frame();
+    ExpectWindow(SeenX(), 6200.0, 7200.0);
+}
+
+TEST_F(AutoScrollFrameTest, ZoomOut_IsCappedAtTheConfiguredRange) {
+    SetLine(6000.0);
+    chart_->SetAutoScrollSpan(2000.0);
+    chart_->SetAutoScrollEnabled(true);
+    Frame();
+    Frame();
+    // Zooming out past the whole day shows exactly the whole day.
+    const double zLo = 0.0, zHi = 30000.0;
+    Frame(&zLo, &zHi);
+    ExpectWindow(SeenX(), 0.0, 14400.0);
+}
+
+TEST_F(AutoScrollFrameTest, Drag_PausesUntilDraggedBackToTheFollowPosition) {
+    SetLine(6000.0);
+    chart_->SetAutoScrollSpan(2000.0);
+    chart_->SetAutoScrollEnabled(true);
+    Frame();
+    Frame();
+    ExpectWindow(SeenX(), 4400.0, 6400.0);
+    // Drag left to look at the morning: the view stays where the user put it.
+    const double pLo = 3000.0, pHi = 5000.0;
+    Frame(&pLo, &pHi);
+    Frame();
+    ExpectWindow(SeenX(), 3000.0, 5000.0);
+    EXPECT_TRUE(chart_->AutoScrollPaused());
+    // New data must not yank the view back while paused.
+    SetLine(7000.0);
+    Frame();
+    Frame();
+    ExpectWindow(SeenX(), 3000.0, 5000.0);
+    EXPECT_TRUE(chart_->AutoScrollPaused());
+    // Right edge 100 s short of the follow position (7000 + 0.2·2000) is not enough.
+    const double rLo = 5300.0, rHi = 7300.0;
+    Frame(&rLo, &rHi);
+    EXPECT_TRUE(chart_->AutoScrollPaused());
+    // Right edge reaching the follow position resumes: re-anchored on the latest (7000).
+    const double bLo = 5400.0, bHi = 7400.0;
+    Frame(&bLo, &bHi);
+    EXPECT_FALSE(chart_->AutoScrollPaused());
+    ExpectWindow(SeenX(), 5400.0, 7400.0);
+}
+
+TEST_F(AutoScrollFrameTest, ResumeAutoScroll_ReanchorsImmediately) {
+    SetLine(6000.0);
+    chart_->SetAutoScrollSpan(2000.0);
+    chart_->SetAutoScrollEnabled(true);
+    Frame();
+    Frame();
+    const double pLo = 3000.0, pHi = 5000.0;
+    Frame(&pLo, &pHi);
+    Frame();
+    EXPECT_TRUE(chart_->AutoScrollPaused());
+    chart_->ResumeAutoScroll();
+    Frame();
+    EXPECT_FALSE(chart_->AutoScrollPaused());
+    ExpectWindow(SeenX(), 4400.0, 6400.0);
+}
+
+TEST_F(AutoScrollFrameTest, HiddenSeries_DoesNotDriveTheAnchor) {
+    SetLine(4000.0);
+    TimeSeriesDef defB;
+    defB.label = "B";
+    const int b = chart_->AddSeries(defB);
+    SetLine(9000.0, b);
+    chart_->SetAutoScrollSpan(2000.0);
+    chart_->SetAutoScrollEnabled(true);
+    Frame();
+    Frame();
+    Frame();
+    ExpectWindow(SeenX(), 7400.0, 9400.0); // B's end drives the anchor while shown
+    ImPlotContext* ctx = ImPlot::GetCurrentContext();
+    ImPlotPlot* plot = ctx->Plots.TryGetMapData(0);
+    ASSERT_NE(plot, nullptr);
+    ImPlotItem* itemB = plot->Items.GetItemByIndex(1);
+    ASSERT_NE(itemB, nullptr);
+    itemB->Show = false; // the legend click
+    Frame();
+    Frame();
+    ExpectWindow(SeenX(), 2400.0, 4400.0); // now A's end does
+}
+
+TEST_F(AutoScrollFrameTest, ToggledOff_LeavesTheViewWhereItIs) {
+    SetLine(6000.0);
+    chart_->SetAutoScrollSpan(2000.0);
+    chart_->SetAutoScrollEnabled(true);
+    Frame();
+    Frame();
+    ExpectWindow(SeenX(), 4400.0, 6400.0);
+    chart_->SetAutoScrollEnabled(false);
+    SetLine(7000.0);
+    Frame();
+    Frame();
+    ExpectWindow(SeenX(), 4400.0, 6400.0); // no longer following
+    // Re-enabled: the explicit span is re-applied on the current latest point.
+    chart_->SetAutoScrollEnabled(true);
+    Frame();
+    Frame();
+    ExpectWindow(SeenX(), 5400.0, 7400.0);
+}
+
+TEST_F(AutoScrollFrameTest, NoSpanGiven_StartsFromTheZoomInView) {
+    SetLine(6000.0);
+    Frame();
+    Frame();
+    const double zLo = 2000.0, zHi = 8000.0; // the user's own zoom, width 6000
+    Frame(&zLo, &zHi);
+    chart_->SetAutoScrollEnabled(true);
+    Frame();
+    Frame();
+    ExpectWindow(SeenX(), 1200.0, 7200.0); // 6000 − 0.8·6000
+}
+
+TEST_F(AutoScrollFrameTest, Anchor_IsConfigurable) {
+    SetLine(6000.0);
+    chart_->SetAutoScrollSpan(2000.0);
+    chart_->SetAutoScrollAnchor(0.5);
+    chart_->SetAutoScrollEnabled(true);
+    Frame();
+    Frame();
+    ExpectWindow(SeenX(), 5000.0, 7000.0);
+}
+
 // ── Session-aligned X ticks (pure MakeSessionTicks math) ──────────────────────
 // 日内轴:开收盘边界必须落在刻度上,即使步长不能整除时段;午休折叠处(11:30 与
 // 13:00 同轴位)只出一个刻度。纯函数,无需 ImPlot 帧。

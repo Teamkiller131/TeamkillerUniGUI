@@ -227,6 +227,48 @@ public:
     static std::vector<double> MakeSessionTicks(const SessionAxis& axis, double lo, double hi,
                                                 double step, int maxTicks);
 
+    /// Follow-the-latest X scrolling (opt-in, trading-chart style). While on, the newest
+    /// point of the visible series is pinned at `ratio` of the axis width — 0.8 by
+    /// default, so the right-hand end of the curves sits 4/5 of the way across and the
+    /// last fifth stays empty as looking-ahead room — and the window slides as data
+    /// arrives. A Y range-fit (SetYRangeFit) follows the sliding window by itself.
+    ///
+    /// The window keeps its width (SetAutoScrollSpan). Wheel zoom still works while
+    /// following: the new width is kept, re-anchored on the latest point. Dragging the
+    /// plot pauses the follow so history can be inspected; dragging back until the
+    /// view's right edge reaches the follow position resumes it — AutoScrollPaused()
+    /// tells the two apart, so the app can label its toggle. Series hidden through the
+    /// legend do not count as "latest", same as for the fit.
+    ///
+    /// The window never leaves the configured X range (SetXAxisRange): early in a
+    /// session it is held at the range start and the latest point travels left→right
+    /// until it reaches the anchor; only then does the window start sliding.
+    void SetAutoScrollEnabled(bool on);
+    bool AutoScrollEnabled() const { return autoScroll_; }
+    /// True while the user dragged away from the follow position.
+    bool AutoScrollPaused() const { return autoScrollPaused_; }
+    /// Ends a pause early: the next frame re-anchors on the latest point.
+    void ResumeAutoScroll();
+    /// Window width in X units while following. `0` (default) = start from whatever zoom
+    /// the user has when the feature is switched on. Re-applied on every (re)enable; a
+    /// wheel zoom made while following is the working width until then.
+    void SetAutoScrollSpan(double span) { autoScrollSpan_ = span > 0.0 ? span : 0.0; }
+    /// Where the latest point sits across the axis: strictly inside (0, 1). Default 0.8.
+    void SetAutoScrollAnchor(double ratio);
+    /// The X range the axis actually showed over the last frame (the sliding window
+    /// while following, the user's pan/zoom, or the configured range) — `{0, 0}` before
+    /// the first frame. Mirrors GetYAxisRange.
+    std::pair<double, double> GetXAxisRange() const { return {lastXMin_, lastXMax_}; }
+
+    /// Pure layout math of the sliding window (public so tests can pin it without an
+    /// ImPlot frame): the [lo, hi] that puts `xLatest` at `ratio` of the width with the
+    /// given `span`. With `hasDomain`, the window is shifted to lie inside
+    /// [domainMin, domainMax] (a span wider than the domain is pinned to the domain's
+    /// start). Returns {0, 0} for a non-positive span or an invalid ratio.
+    static std::pair<double, double> AutoScrollWindow(double xLatest, double span, double ratio,
+                                                      bool hasDomain, double domainMin,
+                                                      double domainMax);
+
     /// X axis label.
     void SetXAxisLabel(const std::string& label);
     void SetYAxisLabel(const std::string& label);
@@ -400,6 +442,14 @@ public:
         SetRubberBandZoom(on);
         return *this;
     }
+    TimeSeriesChart& WithAutoScrollEnabled(bool on) {
+        SetAutoScrollEnabled(on);
+        return *this;
+    }
+    TimeSeriesChart& WithAutoScrollSpan(double span) {
+        SetAutoScrollSpan(span);
+        return *this;
+    }
 
 private:
     struct Series {
@@ -462,6 +512,18 @@ private:
     // the fit runs (before the setup is locked). 0 = shown, 1 = hidden.
     std::vector<char> legendHidden_;
     std::vector<char> refHidden_;
+    // Follow-the-latest X scrolling (SetAutoScrollEnabled).
+    bool autoScroll_ = false;        // following is on
+    bool autoScrollPaused_ = false;  // the user dragged away; ResumeAutoScroll / drag back ends it
+    bool autoScrollArmed_ = false;   // we forced the X window last frame → a different incoming range is user input
+    double autoScrollSpan_ = 0.0;    // 0 = start from the current zoom on enable
+    double autoScrollAnchor_ = 0.8;  // latest point position across the axis
+    double autoSpanCur_ = 0.0;       // working width: the explicit span, else the zoom picked up on enable / by wheel
+    double autoSetMin_ = 0.0, autoSetMax_ = 0.0; // the window forced last frame (input detection)
+    /// Anchors the X window on the latest point, or classifies last frame's user input
+    /// (zoom → adopt the width, pan → pause). Only valid between BeginPlot and EndPlot,
+    /// after the incoming range was captured and before the setup is locked.
+    void ApplyAutoScroll(double inMin, double inMax, bool skipThisFrame);
     /// Draws the readout. Only valid between BeginPlot and EndPlot (needs GetPlotRect and
     /// the plot's item state), so it is private and called from Render.
     void DrawLatestValues();
