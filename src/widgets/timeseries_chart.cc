@@ -705,7 +705,8 @@ void TimeSeriesChart::Render() {
             auto& s = series_[si];
             // Readout row for this series — visible series only (hidden ones are left
             // out, same rule as the fit); a series without points still gets a "--" row.
-            if (latestValues_ && !legendHidden_[si]) {
+            const bool hasRow = latestValues_ && !legendHidden_[si];
+            if (hasRow) {
                 LatestValue row;
                 row.label = s.def.label;
                 row.color = s.def.color;
@@ -738,11 +739,23 @@ void TimeSeriesChart::Render() {
             }
 
             ImPlot::SetAxis(s.def.yAxisId == 3 ? ImAxis_Y3 : ImAxis_Y1);
-            ImPlot::PlotLine(s.def.label.c_str(), xs.data(), ys.data(), (int) xs.size());
+            // A styled series — colour and width — goes to the plot as the per-call spec:
+            // ImPlot v1.0 has no SetNextLineStyle any more. Unstyled series keep ImPlot's
+            // automatic colour, which is what every series got before `styled` existed
+            // (the migration had dropped series styling; only the reference lines kept it).
+            ImPlotSpec spec;
+            if (s.def.styled) {
+                spec.LineColor = ImGui::ColorConvertU32ToFloat4(s.def.color);
+                spec.LineWeight = (s.def.lineWeight > 0.0f) ? s.def.lineWeight : 1.0f;
+            }
+            ImPlot::PlotLine(s.def.label.c_str(), xs.data(), ys.data(), (int) xs.size(), spec);
             // Read the legend state back for the next frame's fit and readout (see the
             // fit block for why this cannot be looked up before the setup is locked).
             const ImPlotItem* item = ImPlot::GetItem(s.def.label.c_str());
             legendHidden_[si] = (item && !item->Show) ? 1 : 0;
+            // The readout swatch shows the colour the line was actually drawn in, the
+            // auto colour included, so it always matches the legend.
+            if (hasRow && item) latestRows_.back().color = item->Color;
         }
 
         for (size_t i = 0; i < refLines_.size(); ++i) {

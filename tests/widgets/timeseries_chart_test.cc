@@ -513,6 +513,125 @@ TEST_F(VisibleFitFrameTest, LatestValues_OffByDefault_NoRowsAndNoEffectOnFit) {
     EXPECT_NEAR(Seen().first, -50.5, 1e-9);
 }
 
+// ── Series styling (headless frames) ──────────────────────────────────────────
+// `TimeSeriesDef::styled` draws the line in the stored colour / width. Unstyled series
+// keep ImPlot's automatic colour — the only colour any series had between the ImPlot
+// v1.0 migration and 2026-12-14, when the stored colour stopped being drawn. Items are
+// read back after the frame, once the plot's item pool has them.
+namespace {
+
+class SeriesStyleTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        IMGUI_CHECKVERSION();
+        ImGui::CreateContext();
+        ImPlot::CreateContext();
+        ImGui::GetIO().DisplaySize = ImVec2(800, 600);
+        ImGui::GetIO().Fonts->Build();
+        chart_ = std::make_unique<TimeSeriesChart>("seriesstyle");
+        chart_->SetXAxisRange(0.0, 20.0);
+        chart_->SetLatestValuesEnabled(true);
+    }
+    void TearDown() override {
+        chart_.reset();
+        ImPlot::DestroyContext();
+        ImGui::DestroyContext();
+    }
+
+    void Frame() {
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(0, 0));
+        ImGui::SetNextWindowSize(ImVec2(800, 600));
+        ImGui::Begin("host");
+        chart_->Render();
+        ImGui::End();
+        ImGui::Render();
+    }
+
+    int AddLine(const char* label, ImU32 color, bool styled) {
+        TimeSeriesDef def;
+        def.label = label;
+        def.color = color;
+        def.styled = styled;
+        const int id = chart_->AddSeries(def);
+        std::vector<double> xs, ys;
+        for (int i = 0; i <= 10; ++i) {
+            xs.push_back(i);
+            ys.push_back(i);
+        }
+        chart_->SetSeriesData(id, xs, ys);
+        return id;
+    }
+
+    /// The colour ImPlot recorded for the n-th plot item. Items are created in plot
+    /// order (A = 0, B = 1, …); 0 = no such item. Looked up by index, not by label:
+    /// the label lookup goes through ImGui::GetID and needs the frame's ID stack.
+    static ImU32 ItemColor(int index) {
+        ImPlotContext* ctx = ImPlot::GetCurrentContext();
+        for (int n = 0; n < ctx->Plots.GetMapSize(); ++n) {
+            ImPlotPlot* plot = ctx->Plots.TryGetMapData(n);
+            if (!plot)
+                continue;
+            const ImPlotItem* item = plot->Items.GetItemByIndex(index);
+            if (item && item->ID != 0)
+                return item->Color;
+        }
+        return 0;
+    }
+
+    std::unique_ptr<TimeSeriesChart> chart_;
+};
+} // namespace
+
+TEST_F(SeriesStyleTest, StyledIsOffByDefault) {
+    EXPECT_FALSE(TimeSeriesDef{}.styled);
+}
+
+TEST_F(SeriesStyleTest, Styled_IsDrawnInTheStoredColor) {
+    const ImU32 orange = IM_COL32(239, 110, 20, 255);
+    const ImU32 faded = IM_COL32(239, 110, 20, 110);
+    AddLine("A", orange, true);
+    AddLine("B", faded, true);
+    Frame();
+    Frame();
+    EXPECT_EQ(ItemColor(0), orange);
+    EXPECT_EQ(ItemColor(1), faded); // alpha included
+    // Styled lines added and removed around others keep their colour: it is theirs,
+    // not a slot in a cycle.
+    AddLine("C", IM_COL32(16, 185, 129, 255), true);
+    Frame();
+    Frame();
+    EXPECT_EQ(ItemColor(0), orange);
+    EXPECT_EQ(ItemColor(1), faded);
+    EXPECT_EQ(ItemColor(2), IM_COL32(16, 185, 129, 255));
+}
+
+TEST_F(SeriesStyleTest, Unstyled_KeepsTheAutomaticColor) {
+    const ImU32 orange = IM_COL32(239, 110, 20, 255);
+    AddLine("A", orange, false); // the stored colour is not drawn…
+    AddLine("B", orange, false);
+    Frame();
+    Frame();
+    const ImU32 a = ItemColor(0), b = ItemColor(1);
+    EXPECT_NE(a, 0u);
+    EXPECT_NE(b, 0u);
+    EXPECT_NE(a, b); // …several lines still tell apart on their own
+}
+
+TEST_F(SeriesStyleTest, ReadoutSwatch_MatchesTheDrawnLine) {
+    const ImU32 orange = IM_COL32(239, 110, 20, 255);
+    AddLine("A", orange, false); // auto-coloured: the swatch must not show the stored one
+    AddLine("B", orange, true);
+    Frame();
+    Frame();
+    const auto rows = chart_->GetLatestValues();
+    ASSERT_EQ(rows.size(), 2u);
+    EXPECT_EQ(rows[0].color, ItemColor(0));
+    EXPECT_NE(rows[0].color, 0u);
+    EXPECT_EQ(rows[1].color, ItemColor(1));
+    EXPECT_EQ(rows[1].color, orange);
+}
+
 TEST(TimeSeriesChartTest, LatestPoint_PicksLargestX_NotBack) {
     // AppendPoint/UpsertPoint callers may feed timestamps out of order: "latest" is the
     // largest X, wherever it sits in the container.

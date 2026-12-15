@@ -47,6 +47,18 @@
   to read the lines that were left left the axis exactly as stretched as before. Both
   fit paths now ignore hidden series and hidden reference lines; with everything
   hidden the last range is held instead of snapping to ImPlot's empty auto-fit.
+- **TimeSeriesChart: `TimeSeriesDef::styled` — a series drawn in its stored colour.**
+  Since the ImPlot v1.0 migration the series `PlotLine` call carried no style: every line
+  came out in ImPlot's automatic colour at 1 px, whatever `color` / `lineWeight` said
+  (only the reference lines had kept theirs). Setting `styled = true` now draws the line
+  in exactly that colour — alpha included — and width, through the per-call
+  `ImPlotSpec`. Unstyled series are untouched and keep the automatic colour, which is
+  what every chart has shown since the migration; the opt-in exists for series that come
+  and go (the A50 display groups), where a line has to keep the colour the page shows for
+  the same thing elsewhere. The latest-values readout now takes its swatch from the drawn
+  line, so the swatch and the legend can no longer disagree. Four frame tests pin the
+  styled colour (also when other series are added later), the automatic colour for
+  unstyled series and the swatch.
 
 ### Added
 - **TimeSeriesChart: time-axis auto-scroll (follow the latest point).**

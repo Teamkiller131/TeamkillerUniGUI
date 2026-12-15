@@ -15,10 +15,21 @@
 
 namespace unigui {
 
+/// One data series of a TimeSeriesChart.
 struct TimeSeriesDef {
     std::string label;
+    /// Line colour; drawn only when `styled` is set (see there).
     ImU32 color = IM_COL32(14, 165, 233, 255);
+    /// Line width in pixels; drawn only when `styled` is set.
     float lineWeight = 1.5f;
+    /// Draw the line in `color` / `lineWeight`. Off by default: between the ImPlot v1.0
+    /// migration and 2026-12-14 the stored colour was never drawn and every series took
+    /// ImPlot's automatic colour — which is what all existing charts were built and looked
+    /// at on — so the colour is applied only where a caller asks for it. The case that
+    /// needs it: series that come and go (the A50 display groups), where the line has to
+    /// keep the colour the page shows for the same thing elsewhere, whatever is added or
+    /// removed around it.
+    bool styled = false;
     int yAxisId = 1;
 };
 
